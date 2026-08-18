@@ -6,19 +6,22 @@ import re
 # function definitions
 #######################################################################################################################
 
-def common_type(dtype1, dtype2):
+def common_type(dtype1: pl.DataType, dtype2: pl.DataType) -> pl.DataType:
     '''
-    infer smallest common dtype.
+    Infer smallest common data type.
+    :param dtype1: pl.DataType
+    :param dtype2: pl.DataType
+    :return: pl.DataType, safe for join.
     '''
     type_rank = {
-    pl.Int8: 1,
-    pl.Int16: 2,
-    pl.Int32: 3,
-    pl.Int64: 4,
-    pl.UInt8: 5,
-    pl.UInt16: 6,
-    pl.UInt32: 7,
-    pl.UInt64: 8,
+        pl.Int8: 1,
+        pl.Int16: 2,
+        pl.Int32: 3,
+        pl.Int64: 4,
+        pl.UInt8: 5,
+        pl.UInt16: 6,
+        pl.UInt32: 7,
+        pl.UInt64: 8,
     }
     if dtype1 == dtype2:
         return dtype1
@@ -45,9 +48,8 @@ def set_join_keys(df_left: pl.DataFrame, df_right: pl.DataFrame, cols_personal: 
     cols_personal = list(cols_personal)
     print("Personal keys:", cols_personal)
 
-    # todo: probs best / most stable variant is to leave out PLSC WHOT WHOT_xxx / BY1Z missing in 2004
     cols_voja_left = [
-        col for col in df_left.columns if re.fullmatch(r".+VOJA([12]?)$", col)
+        col for col in df_left.columns if re.fullmatch(r".+VOJA([12]?)$", col) #and col != "VSZWVOJA"
     ]
     cols_voja_left = [
         col for col in cols_voja_left if col.replace("VOJA", "JA") in df_right.columns
@@ -62,6 +64,7 @@ def set_join_keys(df_left: pl.DataFrame, df_right: pl.DataFrame, cols_personal: 
     keys_left = cols_personal + cols_voja_left + cols_vovo_left
     keys_right = cols_personal + cols_ja_right + cols_voja_right
     print("Done.")
+
     return keys_left, keys_right
 
 def infer_ids(df_left: pl.DataFrame, df_right: pl.DataFrame, keys_left: list, keys_right: list) -> pl.DataFrame:
@@ -78,7 +81,7 @@ def infer_ids(df_left: pl.DataFrame, df_right: pl.DataFrame, keys_left: list, ke
     df_right = df_right.with_row_index("ID")
     df_raw = df_right.clone()
 
-    # in 2011, restrict duplicates to earliest entry (most likely to match with previous year)
+    # in 2011 / if timestamp variable present, restrict duplicates to earliest entry
     if "SYDT" in df_left.columns:
         duplicates = df_left.group_by("FDZ_ID").len().filter(pl.col("len") > 1).select("FDZ_ID")
         df_left_dupl = df_left.join(duplicates, on="FDZ_ID", how="inner")
@@ -117,7 +120,7 @@ def infer_ids(df_left: pl.DataFrame, df_right: pl.DataFrame, keys_left: list, ke
     unique_ID = df_match.group_by("ID").len().filter(pl.col("len") == 1).select("ID")
     df_match = df_match.join(unique_FDZ_ID, on="FDZ_ID", how="inner").join(unique_ID, on="ID", how="inner")
 
-    # calculate complement to return for next pass
+    # calculate complement to return for pass nr 2
     df_rest = df_raw.join(df_match.select("ID"), on="ID", how="anti").drop("ID")
     # infer FDZ_ID
     df_match = df_raw.join(df_match.select("FDZ_ID", "ID"), on="ID", how="inner").drop("ID")
@@ -125,7 +128,6 @@ def infer_ids(df_left: pl.DataFrame, df_right: pl.DataFrame, keys_left: list, ke
     print("Done.")
 
     return df_match, df_rest
-
 
 def full_infer_pipe(df_left: pl.DataFrame, df_right:pl.DataFrame) -> pl.DataFrame:
     '''
@@ -136,6 +138,13 @@ def full_infer_pipe(df_left: pl.DataFrame, df_right:pl.DataFrame) -> pl.DataFram
     '''
     if "BYZ1" in df_right.columns:
         df_right = df_right.rename({"BYZ1": "BY1Z"})
+
+    # recode VSZWJA, VSZWVOJA in 2004 to match format in newer datasets
+    if df_right["JA"].item(0) == 2004:
+        df_right = df_right.with_columns(
+            VSZWJA= pl.when(pl.col("VSZWJA").is_between(1,2)).then(1).otherwise(pl.col("VSZWJA")),
+            VSZWVOJA=pl.when(pl.col("VSZWVOJA").is_between(1, 2)).then(1).otherwise(pl.col("VSZWVOJA"))
+            )
 
     # pass 1, use stable + unstable demographic keys
     print("Pass nr. 1:")
@@ -153,29 +162,37 @@ def full_infer_pipe(df_left: pl.DataFrame, df_right:pl.DataFrame) -> pl.DataFram
     keys_left, keys_right = set_join_keys(df_left_new, df_right_new, cols_personal)
     res_2, df_right_new = infer_ids(df_left_new, df_right_new, keys_left, keys_right)
 
-    # pass 3, use only stable demographic keys
-    print("Pass nr. 3:")
-    cols_personal = ["GBJA", "GBMO", "GEVS", "BY1", "BY1Z", "VSKN"]
+    # pass 3, use only stable demographic keys + regional indicators
+    print("Pass nr. 3")
+    cols_personal = ["GBJA", "GBMO", "GEVS", "BY1", "BY1Z", "VSKN", 'PLSC', 'WHOT', 'WHOT_BLAND', 'WHOT_REGBEZ',
+                     'WHOT_KREIS']
     df_left_new = df_left_new.join(res_2.select("FDZ_ID"), on="FDZ_ID", how="anti")
     keys_left, keys_right = set_join_keys(df_left_new, df_right_new, cols_personal)
-    res_3, df_x = infer_ids(df_left_new, df_right_new, keys_left, keys_right)
+    res_3, df_right_new = infer_ids(df_left_new, df_right_new, keys_left, keys_right)
+
+    # pass 4, use only stable demographic keys
+    print("Pass nr. 4:")
+    cols_personal = ["GBJA", "GBMO", "GEVS", "BY1", "BY1Z", "VSKN"]
+    df_left_new = df_left_new.join(res_3.select("FDZ_ID"), on="FDZ_ID", how="anti")
+    keys_left, keys_right = set_join_keys(df_left_new, df_right_new, cols_personal)
+    res_4, _ = infer_ids(df_left_new, df_right_new, keys_left, keys_right)
 
     # patch together
-    df_left = pl.concat([res_1, res_2, res_3])
+    df_left = pl.concat([res_1, res_2, res_3, res_4])
 
     return df_left
-  
+
 #######################################################################################################################
 # run
 #######################################################################################################################
 
 def run():
     # load data
-    df_left = # TODO: LOAD DATA FOR 2011
-  
+    df_left = pl.read_parquet(r"D:\projects\0600\akvs\akvs_2011.parquet")
+
     # run inference
     for year in range(2010, 2003, -1):
-        df_right = # TODO: LOAD DATA FOR {year}
+        df_right = pl.read_parquet(f"D:/projects/0600/akvs/akvs_{year}.parquet")
         df_left = full_infer_pipe(df_left, df_right)
         print(f"Inferred FDZ_IDs for AKVS {year}: {df_left.height}")
 
